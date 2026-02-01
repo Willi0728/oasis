@@ -1,9 +1,12 @@
-<!DOCTYPE html>
+<!doctype html>
 <html>
     <head>
-        <link data-trunk rel="rust" href="Cargo.toml">
+        <!-- To link this file with the main project -->
+        <link data-trunk rel="rust" href="Cargo.toml" />
         <style>
-            html, body {
+            /* To make the canvas fill up the entire screen */
+            html,
+            body {
                 margin: 0;
                 width: 100%;
                 height: 100%;
@@ -17,6 +20,8 @@
         </style>
     </head>
     <body>
+        <!-- Our canvas. It will crash without it.
+             More details at src/main.rs:56:99     -->
         <canvas id="canvas"></canvas>
     </body>
 </html>

@@ -4,14 +4,32 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# GPU access
 wgpu = "28.0.0"
+
+# GUI - eframe relies on egui.
+# Bytemuck allows us to split bytes for the GPU
+# Persistence stores app data like FOV and position
+# Serde is a serialization tool to serialize a GUI into an efficient data structure.
+# Rayon is a multithreader, to run projection tasks in different threads.
 egui = { version = "0.33.3", features = ["bytemuck", "persistence", "serde", "rayon"] }
 eframe = { version = "0.33.3", features = ["persistence"] }
+egui_extras = "0.33.3"
+
+# Pollster is a lightweight async library
 pollster = "0.4.0"
+
+# See above for details
 rayon = "1.11.0"
 bytemuck = { version = "1.24.0", features = ["derive"] }
-approx = "0.5.1"
 serde = { version = "1.0.228", features = ["derive"] }
+
+# Approximately equal tools, used for testing
+approx = "0.5.1"
+
+# Support for websites
 wasm-bindgen-futures = { version = "0.4.56" }
-log = "0.4.29"
 web-sys = "0.3.83"
+
+# General logging crate
+log = "0.4.29"

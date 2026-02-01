@@ -1,28 +1,12 @@
+use crate::geometry::*;
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use std::sync::mpsc;
+use std::sync::Mutex;
 use wgpu::{
     Device, Queue, RequestAdapterError, RequestAdapterOptions, RequestDeviceError, util::DeviceExt,
 };
 
-type RotationMatrix = [[f32; 4]; 4];
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct Point2D {
-    x: f32,
-    y: f32,
-}
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct Point3D {
-    x: f32,
-    y: f32,
-    z: f32,
-}
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Rotation3D {
-    pitch: f32,
-    yaw: f32,
-    roll: f32,
-}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable, Default, PartialEq)]
 struct GpuInput {
@@ -30,18 +14,6 @@ struct GpuInput {
     y: f32,
     z: f32,
     w: f32,
-}
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Triangle3D {
-    a: Point3D,
-    b: Point3D,
-    c: Point3D,
-}
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Triangle2D {
-    a: Point2D,
-    b: Point2D,
-    c: Point2D,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -67,7 +39,7 @@ const GPU_PROJECT_SHADER: &str = include_str!("project.wgsl");
 #[derive(Debug, Default)]
 pub(crate) struct Camera {
     rotation: Rotation3D,
-    position: Point3D,
+    position: Vec3D,
 }
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectionOptions {
@@ -84,6 +56,7 @@ pub(crate) struct GpuOptions {
     queue: Queue,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    projection_buffers: Mutex<Option<GpuProjectionBuffers>>,
 }
 
 pub(crate) enum ProjectionDevice {
@@ -175,6 +148,7 @@ impl GpuOptions {
             queue,
             bind_group_layout,
             pipeline,
+            projection_buffers: Mutex::new(None),
         }
     }
     pub fn default() -> Result<Self, GpuError> {
@@ -192,18 +166,78 @@ impl GpuOptions {
     }
 }
 
-impl Point2D {
-    fn from(x: f32, y: f32) -> Self {
-        Self { x, y }
+struct GpuProjectionBuffers {
+    input: wgpu::Buffer,
+    output: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    uniform: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    capacity: usize,
+}
+
+impl GpuProjectionBuffers {
+    fn new(device: &Device, layout: &wgpu::BindGroupLayout, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let input_size = (capacity * size_of::<GpuInput>()) as u64;
+        let output_size = (capacity * size_of::<GpuProjectOutput>()) as u64;
+
+        let input = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("projector_points_input"),
+            size: input_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("projector_output_buffer"),
+            size: output_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("projector_readback_buffer"),
+            size: output_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("projector_uniform_buffer"),
+            size: size_of::<GpuProjectUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("projector_gpu_bind_group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+
+        Self {
+            input,
+            output,
+            readback,
+            uniform,
+            bind_group,
+            capacity,
+        }
     }
 }
-impl Point3D {
-    fn from(x: f32, y: f32, z: f32) -> Self {
-        Self { x, y, z }
-    }
-}
-impl From<Point3D> for GpuInput {
-    fn from(v: Point3D) -> Self {
+
+impl From<Vec3D> for GpuInput {
+    fn from(v: Vec3D) -> Self {
         GpuInput {
             x: v.x,
             y: v.y,
@@ -212,9 +246,9 @@ impl From<Point3D> for GpuInput {
         }
     }
 }
-impl From<GpuInput> for Point3D {
+impl From<GpuInput> for Vec3D {
     fn from(v: GpuInput) -> Self {
-        Point3D {
+        Vec3D {
             x: v.x,
             y: v.y,
             z: v.z,
@@ -243,10 +277,10 @@ impl Default for ProjectionOptions {
     }
 }
 impl Triangle3D {
-    pub(crate) fn new(a: Point3D, b: Point3D, c: Point3D) -> Self {
+    pub(crate) fn new(a: Vec3D, b: Vec3D, c: Vec3D) -> Self {
         Self { a, b, c }
     }
-    pub(crate) fn vertices(&self) -> [Point3D; 3] {
+    pub(crate) fn vertices(&self) -> [Vec3D; 3] {
         [self.a, self.b, self.c]
     }
     pub(crate) fn project(
@@ -257,8 +291,8 @@ impl Triangle3D {
     ) -> Result<Triangle2D, Error> {
         project_triangle(mat, camera, self, proj)
     }
-    pub(crate) fn pack(triangles: &[Triangle3D]) -> Vec<Point3D> {
-        let mut points: Vec<Point3D> = Vec::with_capacity(triangles.len() * 3);
+    pub(crate) fn pack(triangles: &[Triangle3D]) -> Vec<Vec3D> {
+        let mut points: Vec<Vec3D> = Vec::with_capacity(triangles.len() * 3);
         for tri in triangles {
             points.push(tri.a);
             points.push(tri.b);
@@ -266,7 +300,7 @@ impl Triangle3D {
         }
         points
     }
-    pub(crate) fn unpack(points: &[Point3D]) -> Vec<Triangle3D> {
+    pub(crate) fn unpack(points: &[Vec3D]) -> Vec<Triangle3D> {
         points
             .chunks_exact(3)
             .map(|a| Triangle3D {
@@ -309,7 +343,7 @@ impl ProjectionDevice {
     pub(crate) fn project(
         &self,
         camera: &Camera,
-        positions: &[Point3D],
+        positions: &[Vec3D],
         proj: &ProjectionOptions,
     ) -> Vec<Option<Point2D>> {
         match self {
@@ -319,7 +353,7 @@ impl ProjectionDevice {
     }
     fn project_batch_cpu(
         camera: &Camera,
-        positions: &[Point3D],
+        positions: &[Vec3D],
         proj: &ProjectionOptions,
     ) -> Vec<Option<Point2D>> {
         positions
@@ -331,7 +365,7 @@ impl ProjectionDevice {
     fn project_batch_gpu(
         opts: &GpuOptions,
         camera: &Camera,
-        positions: &[Point3D],
+        positions: &[Vec3D],
         proj: &ProjectionOptions,
     ) -> Vec<Option<Point2D>> {
         if positions.is_empty() {
@@ -350,7 +384,7 @@ impl ProjectionDevice {
         let scale_y = focal * (proj.screen_height as f32 / 2.0);
 
         let uniform = GpuProjectUniform {
-            rotation,
+            rotation: *rotation,
             camera_position: [camera.position.x, camera.position.y, camera.position.z, 0.0],
             clip: [proj.near_clip, proj.far_clip, 0.0, 0.0],
             scale: [scale_x, scale_y, 0.0, 0.0],
@@ -367,7 +401,25 @@ impl ProjectionDevice {
             })
             .collect();
 
-        match dispatch_gpu_projection(opts, &input, &uniform) {
+        let mut buffers = opts
+            .projection_buffers
+            .lock()
+            .expect("gpu projection buffer lock poisoned");
+        let needs_resize = buffers
+            .as_ref()
+            .map(|buf| buf.capacity < positions.len())
+            .unwrap_or(true);
+        if needs_resize {
+            let capacity = positions.len().next_power_of_two();
+            *buffers = Some(GpuProjectionBuffers::new(
+                &opts.device,
+                &opts.bind_group_layout,
+                capacity,
+            ));
+        }
+        let buffers = buffers.as_ref().expect("gpu projection buffers missing");
+
+        match dispatch_gpu_projection(opts, buffers, &input, &uniform) {
             Ok(result) => result,
             Err(_) => Self::project_batch_cpu(camera, positions, proj),
         }
@@ -384,12 +436,13 @@ fn calculate_matrix(camera: &Rotation3D) -> RotationMatrix {
         [-st, ct * sp, ct * cp, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ]
+    .into()
 }
 
 pub(crate) fn project(
     mat: RotationMatrix,
     camera: &Camera,
-    position: &Point3D,
+    position: &Vec3D,
     proj: &ProjectionOptions,
 ) -> Result<Point2D, Error> {
     // let mat = calculate_matrix(&camera.rotation);
@@ -432,54 +485,21 @@ pub(crate) fn project_triangle(
 
 fn dispatch_gpu_projection(
     opts: &GpuOptions,
+    buffers: &GpuProjectionBuffers,
     payload: &[GpuInput],
     uniforms: &GpuProjectUniform,
 ) -> Result<Vec<Option<Point2D>>, wgpu::BufferAsyncError> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
     let device = &opts.device;
     let queue = &opts.queue;
+    debug_assert_eq!(uniforms.metadata[0] as usize, payload.len());
+    debug_assert!(payload.len() <= buffers.capacity);
 
-    let input_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("projector_points_input"),
-        contents: bytemuck::cast_slice(payload),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("projector_uniform_buffer"),
-        contents: bytemuck::bytes_of(uniforms),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+    queue.write_buffer(&buffers.input, 0, bytemuck::cast_slice(payload));
+    queue.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(uniforms));
     let output_size = (payload.len() * size_of::<GpuProjectOutput>()) as u64;
-    let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("projector_output_buffer"),
-        size: output_size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("projector_readback_buffer"),
-        size: output_size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("projector_gpu_bind_group"),
-        layout: &opts.bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: input_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: output_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-        ],
-    });
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("projector_gpu_encoder"),
@@ -490,14 +510,14 @@ fn dispatch_gpu_projection(
             timestamp_writes: None,
         });
         pass.set_pipeline(&opts.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, &buffers.bind_group, &[]);
         let workgroups = ((payload.len() as u32) + GPU_WORKGROUP_SIZE - 1) / GPU_WORKGROUP_SIZE;
         pass.dispatch_workgroups(workgroups, 1, 1);
     }
-    encoder.copy_buffer_to_buffer(&output_buffer, 0, &readback_buffer, 0, output_size);
+    encoder.copy_buffer_to_buffer(&buffers.output, 0, &buffers.readback, 0, output_size);
     queue.submit(Some(encoder.finish()));
 
-    let slice = readback_buffer.slice(..);
+    let slice = buffers.readback.slice(..output_size);
     let (tx, rx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
         tx.send(res).expect("map_async send failed");
@@ -521,7 +541,7 @@ fn dispatch_gpu_projection(
         }
     }
     drop(mapped);
-    readback_buffer.unmap();
+    buffers.readback.unmap();
 
     Ok(projected)
 }
@@ -604,16 +624,16 @@ mod tests {
         }
     }
 
-    fn generate_test_points() -> Vec<Point3D> {
+    fn generate_test_points() -> Vec<Vec3D> {
         (0..255)
-            .map(|i| Point3D::from(i as f32 * 0.1, (i as f32 * 0.2).sin(), 1.0 + (i % 5) as f32))
+            .map(|i| Vec3D::from(i as f32 * 0.1, (i as f32 * 0.2).sin(), 1.0 + (i % 5) as f32))
             .collect()
     }
 
     fn generate_test_points_as_gpu_inputs() -> Vec<GpuInput> {
         (0..255)
             .map(|i| {
-                Point3D::from(i as f32 * 0.1, (i as f32 * 0.2).sin(), 1.0 + (i % 5) as f32).into()
+                Vec3D::from(i as f32 * 0.1, (i as f32 * 0.2).sin(), 1.0 + (i % 5) as f32).into()
             })
             .collect()
     }
@@ -624,7 +644,7 @@ mod tests {
             project(
                 calculate_matrix(&Camera::default().rotation),
                 &Camera::default(),
-                &Point3D::from(0.0, 0.0, 1.0),
+                &Vec3D::from(0.0, 0.0, 1.0),
                 &ProjectionOptions::default()
             ),
             Ok(Point2D { x: 0.0, y: 0.0 })
@@ -637,7 +657,7 @@ mod tests {
             project(
                 calculate_matrix(&Camera::default().rotation),
                 &Camera::default(),
-                &Point3D::from(0.0, 0.0, -1.0),
+                &Vec3D::from(0.0, 0.0, -1.0),
                 &ProjectionOptions::default()
             ),
             Err(Error::PointTooClose)
@@ -650,7 +670,7 @@ mod tests {
             project(
                 calculate_matrix(&Camera::default().rotation),
                 &Camera::default(),
-                &Point3D::from(0.0, 0.0, 10000.0),
+                &Vec3D::from(0.0, 0.0, 10000.0),
                 &ProjectionOptions::default()
             ),
             Err(Error::PointTooFar)
@@ -666,7 +686,7 @@ mod tests {
             project(
                 calculate_matrix(&Camera::default().rotation),
                 &Camera::default(),
-                &Point3D::from(0.0, 0.0, 0.5),
+                &Vec3D::from(0.0, 0.0, 0.5),
                 &def
             ),
             Err(Error::UnacceptableFOV)
@@ -686,7 +706,7 @@ mod tests {
             project(
                 calculate_matrix(&cam.rotation),
                 &cam,
-                &Point3D::from(-3f32.to_radians().tan(), 0.0, 1.0),
+                &Vec3D::from(-3f32.to_radians().tan(), 0.0, 1.0),
                 &ProjectionOptions::default()
             ),
             Ok(Point2D::from(0.0, 0.0))
@@ -706,7 +726,7 @@ mod tests {
             project(
                 calculate_matrix(&cam.rotation),
                 &cam,
-                &Point3D::from(0.0, 3f32.to_radians().tan(), 1.0),
+                &Vec3D::from(0.0, 3f32.to_radians().tan(), 1.0),
                 &ProjectionOptions::default()
             ),
             Ok(Point2D::from(0.0, 0.0))
@@ -723,7 +743,7 @@ mod tests {
             ..Camera::default()
         };
 
-        let p = Point3D::from(0.0, 1.0, 1.0);
+        let p = Vec3D::from(0.0, 1.0, 1.0);
 
         let projected = project(
             calculate_matrix(&cam.rotation),
@@ -735,7 +755,7 @@ mod tests {
         let control = project(
             calculate_matrix(&Camera::default().rotation),
             &Camera::default(),
-            &Point3D::from(1.0, 0.0, 1.0),
+            &Vec3D::from(1.0, 0.0, 1.0),
             &ProjectionOptions::default(),
         );
         assert!(projected.is_ok());
@@ -766,7 +786,7 @@ mod tests {
         //     GpuInput { x: 5.5, y: -6.5, z: 7.25, w: -8.25, },
         // ];
         let payload = generate_test_points();
-        let result: Vec<Point3D> =
+        let result: Vec<Vec3D> =
             gpu_copy_roundtrip(&device, &queue, &generate_test_points_as_gpu_inputs())
                 .expect("roundtrip")
                 .into_iter()

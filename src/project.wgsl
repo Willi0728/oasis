@@ -1,17 +1,19 @@
+// A shader that transforms 3D points into 2D screen space.
 struct InputPoint {
-    data: vec4<f32>,
+    data: vec4<f32>,  // The three-dimensional position of the point we are projecting.
+                      // It has 4 values because GPUs can handle vec4s better than vec3s.
 };
 
 struct OutputPoint {
-    xy: vec2<f32>,
-    valid: u32,
-    _pad: u32,
+    xy: vec2<f32>,    // The resulting XY coordinates of the point.
+    valid: u32,       // Whether the point is valid (e.g. behind the camera is not valid)
+    _pad: u32,        // And extra padding because GPUs can handle 4x32s more efficiently
 };
 
 struct ProjectUniform {
-    rotation: mat4x4<f32>,
-    camera_position: vec4<f32>,
-    clip: vec4<f32>,
+    rotation: mat4x4<f32>,      // A 4x4 matrix representing the rotation of the camera.
+    camera_position: vec4<f32>, // The position of the camera.
+    clip: vec4<f32>,            //
     scale: vec4<f32>,
     metadata: vec4<u32>,
 };
